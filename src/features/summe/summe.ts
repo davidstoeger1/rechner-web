@@ -1,5 +1,5 @@
-// PROTOTYP – wird in der Umsetzung ersetzt
 const ERROR = "Bitte eine gültige Zahl eingeben.";
+/** 1 Milliarde in Hundertsteln. */
 const LIMIT = 100_000_000_000n;
 
 /** Text → Hundertstel als bigint, oder Error. */
