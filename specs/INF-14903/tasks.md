@@ -1,0 +1,22 @@
+# Aufgaben INF-14903
+
+- [ ] T1 Logik `src/features/summe/summe.ts`: `parseAmount`, `sumCents`, `formatCents` (bigint, Hundertstel).
+- [ ] T2 Unit-Tests `summe.test.ts`, mindestens ein Test je Regel:
+  - AK1 `12,50` + `7,25` → „19,75“
+  - AK2 negative Werte
+  - AK3 `0,1` + `0,2` → „0,30“; `1,005` → Error
+  - AK4 Punkt und Komma
+  - AK5 Grenze ±1 Milliarde gültig, `1000000000,01` und `-1000000000,01` Error; Summe „2.000.000.000,00“
+  - AK6 Formatierung mit Tausenderpunkt
+  - AK7 leer, Whitespace, `abc`, `1,5,5`, `1e3` → Error mit Text „Bitte eine gültige Zahl eingeben.“
+  - `-0` → „0,00“
+- [ ] T3 Seite `SummePage.tsx` nach Vorlage `PercentPage` (nur `PageLayout`, `TextField`, `Button`, `ResultBox`).
+- [ ] T4 Komponententests `SummePage.test.tsx`:
+  - Summe nach Klick (AK1, AK8)
+  - kein Ergebnis vor dem Klick
+  - Fehler unter dem Feld mit `aria-invalid` und Beschreibung, kein Ergebnis (AK7)
+  - Fehler nur am betroffenen Feld
+  - Fehler beheben und erneut berechnen (AK9)
+- [ ] T5 Route in `src/routes.tsx` und Menüeintrag „Summe“ in `src/nav.ts` (Gruppe „Werkzeuge“) (AK10).
+- [ ] T6 Playwright-Test `e2e/summe.spec.ts`: über das Menü zu „Summe“, `12,50` + `7,25` → „19,75“; Fehlerfall; Direktaufruf `/werkzeuge/summe`.
+- [ ] T7 Prüfen: `npm run lint`, `npm run typecheck`, `npm test` fehlerfrei. Bestehende Tests unverändert.
