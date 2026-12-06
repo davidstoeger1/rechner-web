@@ -7,7 +7,7 @@ Menüeintrag: „Summe“ in der Gruppe „Werkzeuge“ von `src/nav.ts`, nach �
 
 Vorlage ist `src/features/percent/PercentPage.tsx`.
 
-- `PageLayout` mit Titel „Summe“ und Einleitung „Berechnet die Summe aus zwei Zahlen.“
+- `PageLayout` mit Titel „Summe“ und Einleitung „Berechnet die Summe aus zwei Zahlen. Erlaubt sind bis zu 2 Nachkommastellen und Beträge bis 1 Milliarde.“
 - `<form onSubmit noValidate>` mit `div.form-grid`:
   - `TextField` id `a`, Label „Zahl 1“, `inputMode="decimal"`, `error` unter dem Feld
   - `TextField` id `b`, Label „Zahl 2“, `inputMode="decimal"`, `error` unter dem Feld

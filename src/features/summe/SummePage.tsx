@@ -29,7 +29,7 @@ export function SummePage() {
   }
 
   return (
-    <PageLayout title="Summe" intro="Berechnet die Summe aus zwei Zahlen.">
+    <PageLayout title="Summe" intro="Berechnet die Summe aus zwei Zahlen. Erlaubt sind bis zu 2 Nachkommastellen und Beträge bis 1 Milliarde.">
       <form onSubmit={onSubmit} noValidate>
         <div className="form-grid">
           <TextField
