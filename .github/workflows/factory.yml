@@ -1,0 +1,303 @@
+# AI-Factory: wird von Jira (Automation → Send web request) über repository_dispatch gestartet.
+#   factory-intake         Ticket prüfen, Rückfragen stellen oder Spec + Szenarien + Design-Entwurf erzeugen
+#   factory-design-rework  Kunde wünscht Änderungen am Design-Entwurf
+#   factory-implement      Kunde hat den Entwurf freigegeben → Umsetzung
+#   factory-fix            Review oder Validierung hat Mängel gefunden (kommt aus factory-pr.yml)
+name: factory
+
+on:
+  repository_dispatch:
+    types: [factory-intake, factory-design-rework, factory-implement, factory-fix]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: factory-${{ github.event.client_payload.issue }}
+  cancel-in-progress: false
+
+env:
+  KEY: ${{ github.event.client_payload.issue }}
+  BRANCH: factory/${{ github.event.client_payload.issue }}
+  JIRA_BASE_URL: ${{ vars.JIRA_BASE_URL }}
+  JIRA_EMAIL: ${{ vars.JIRA_EMAIL }}
+  JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+  MODEL_LIGHT: ${{ vars.MODEL_LIGHT || 'claude-haiku-5-5' }}
+  MODEL_MAIN: ${{ vars.MODEL_MAIN || 'claude-sonnet-5-5' }}
+  MODEL_CODE: ${{ vars.MODEL_CODE || 'claude-sonnet-5-5' }}
+  CODE_TOOLS: "Read,Glob,Grep,Write,Edit,Bash(npm run lint),Bash(npm run typecheck),Bash(npm test),Bash(npm test *),Bash(npx vitest *)"
+
+jobs:
+  # ---------------------------------------------------------------- Eingang prüfen
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ticket-Schlüssel prüfen
+        run: |
+          [[ "$KEY" =~ ^[A-Z][A-Z0-9]+-[0-9]+$ ]] || { echo "Ungültiger Schlüssel: $KEY"; exit 1; }
+          echo "Ereignis ${{ github.event.action }} für $KEY" >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------- Intake
+  intake:
+    needs: guard
+    if: github.event.action == 'factory-intake'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      status: ${{ steps.apply.outputs.status }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Ticket aus Jira lesen
+        run: node .factory/scripts/jira.mjs fetch "$KEY" .factory-run
+      - uses: ./.github/actions/run-agent
+        with:
+          name: intake
+          oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          model: ${{ env.MODEL_LIGHT }}
+          prompt-file: .factory/prompts/intake.md
+          allowed-tools: Read,Glob,Grep,Write
+          max-turns: "15"
+      - name: Ergebnis in Jira umsetzen
+        id: apply
+        run: |
+          status=$(node .factory/scripts/jira.mjs apply-intake "$KEY" .factory-run/intake.json)
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          echo "Intake: $status" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with: { name: ticket, path: .factory-run/, include-hidden-files: true, retention-days: 7 }
+
+  # ---------------------------------------------------------------- Spezifikation
+  spec:
+    needs: intake
+    if: needs.intake.outputs.status == 'ready'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { token: "${{ secrets.FACTORY_PAT }}", fetch-depth: 0 }
+      - uses: actions/download-artifact@v4
+        with: { name: ticket, path: .factory-run }
+      - name: Branch anlegen
+        run: |
+          git config user.name "ai-factory[bot]"
+          git config user.email "ai-factory@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null; then
+            git checkout -b "$BRANCH" "origin/$BRANCH"
+          else
+            git checkout -b "$BRANCH"
+          fi
+      - uses: ./.github/actions/run-agent
+        with:
+          name: spec
+          oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          model: ${{ env.MODEL_MAIN }}
+          prompt-file: .factory/prompts/spec.md
+          extra: "Ticket: ${{ env.KEY }}. Ordner: specs/${{ env.KEY }}/"
+          allowed-tools: Read,Glob,Grep,Write,Edit
+          max-turns: "25"
+      - name: Nur specs/ geändert? Dann committen und pushen
+        run: |
+          test -f "specs/$KEY/spec.md" && test -f "specs/$KEY/design.md" && test -f "specs/$KEY/tasks.md"
+          outside=$(git status --porcelain --untracked-files=all | grep -v " specs/$KEY/" | grep -v " .factory-run/" || true)
+          if [ -n "$outside" ]; then echo "Agent hat Dateien außerhalb von specs/$KEY geändert:"; echo "$outside"; exit 1; fi
+          git add "specs/$KEY"
+          git commit -m "$KEY: Spezifikation, Design und Aufgaben"
+          git push origin "$BRANCH"
+
+  # ---------------------------------------------------------------- Verdeckte Szenarien (eigenes Repo)
+  scenarios:
+    needs: intake
+    if: needs.intake.outputs.status == 'ready'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Nur Prompt und Agent-Action aus dem App-Repo holen
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/actions
+            .factory/prompts
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/rechner-scenarios
+          token: ${{ secrets.SCENARIOS_PAT }}
+          path: scenarios-repo
+      - uses: actions/download-artifact@v4
+        with: { name: ticket, path: scenarios-repo/.ticket }
+      - uses: ./.github/actions/run-agent
+        with:
+          name: scenarios
+          oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          model: ${{ env.MODEL_MAIN }}
+          prompt-file: ${{ github.workspace }}/.factory/prompts/scenarios.md
+          extra: "Ticket: ${{ env.KEY }}. Datei: scenarios/${{ env.KEY }}.yaml"
+          allowed-tools: Read,Glob,Grep,Write
+          disallowed-tools: ""
+          max-turns: "15"
+          working-directory: scenarios-repo
+      - name: Szenarien committen
+        working-directory: scenarios-repo
+        run: |
+          test -f "scenarios/$KEY.yaml"
+          git config user.name "ai-factory[bot]"
+          git config user.email "ai-factory@users.noreply.github.com"
+          git add "scenarios/$KEY.yaml"
+          git commit -m "$KEY: Szenarien" && git push
+
+  # ---------------------------------------------------------------- Design-Entwurf (erstmals oder Überarbeitung)
+  design:
+    needs: [guard, spec]
+    if: >-
+      always() && needs.guard.result == 'success' &&
+      (needs.spec.result == 'success' || github.event.action == 'factory-design-rework')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { token: "${{ secrets.FACTORY_PAT }}", ref: "factory/${{ github.event.client_payload.issue }}" }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - name: Ticket lesen (inkl. Änderungswünschen des Kunden)
+        run: node .factory/scripts/jira.mjs fetch "$KEY" .factory-run
+      - uses: ./.github/actions/run-agent
+        with:
+          name: design
+          oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          model: ${{ env.MODEL_MAIN }}
+          prompt-file: .factory/prompts/design.md
+          extra: >-
+            Ticket: ${{ env.KEY }}. Spec-Ordner: specs/${{ env.KEY }}/.
+            ${{ github.event.action == 'factory-design-rework' && 'Der Kunde wünscht Änderungen am Entwurf. Seine Wünsche stehen in den letzten Kommentaren in .factory-run/issue.md. Passe den bestehenden Entwurf an.' || '' }}
+          allowed-tools: ${{ env.CODE_TOOLS }}
+          max-turns: "50"
+      - name: Prüfungen
+        run: npm run lint && npm run typecheck && npm test
+      - name: Screenshots erstellen
+        run: |
+          npx playwright install --with-deps chromium
+          rm -rf screens && mkdir screens
+          npx playwright test -c .factory/playwright.screens.config.ts "specs/$KEY/screens.spec.ts"
+          ls screens/*.png
+      - name: Committen, pushen, Entwurfs-PR öffnen
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_PAT }}
+        run: |
+          git config user.name "ai-factory[bot]"
+          git config user.email "ai-factory@users.noreply.github.com"
+          git add -A -- src "specs/$KEY"
+          git commit -m "$KEY: Design-Entwurf" || echo "Keine Änderungen"
+          git push origin "$BRANCH"
+          if ! gh pr view "$BRANCH" >/dev/null 2>&1; then
+            title="$KEY: $(jq -r .summary .factory-run/issue.json)"
+            gh pr create --draft --base main --head "$BRANCH" --title "$title" \
+              --label factory-design \
+              --body "Automatisch erstellt von der AI-Factory für $KEY. Spezifikation: \`specs/$KEY/\`."
+          fi
+      - name: Entwurf zur Abnahme nach Jira
+        run: |
+          node .factory/scripts/jira.mjs attach "$KEY" screens/*.png
+          cat > .factory-run/design-comment.md <<EOF
+          Der Design-Entwurf ist fertig. Die Screenshots hängen an diesem Ticket:
+
+          - 01: leere Seite (Desktop)
+          - 02: mit Ergebnis (Desktop)
+          - 03: mit Fehlermeldung (Desktop)
+          - 04: mit Ergebnis (Handy)
+
+          **Freigeben:** Label factory-design-freigegeben hinzufügen.
+          **Änderungen wünschen:** einfach als Kommentar schreiben.
+          EOF
+          node .factory/scripts/jira.mjs comment "$KEY" .factory-run/design-comment.md
+          node .factory/scripts/jira.mjs labels "$KEY" --add factory-design-abnahme --remove factory-in-arbeit
+
+  # ---------------------------------------------------------------- Umsetzung nach Freigabe
+  implement:
+    needs: guard
+    if: github.event.action == 'factory-implement'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { token: "${{ secrets.FACTORY_PAT }}", ref: "factory/${{ github.event.client_payload.issue }}" }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - name: Freigabe in Jira prüfen
+        run: |
+          node .factory/scripts/jira.mjs fetch "$KEY" .factory-run
+          jq -e '.labels | index("factory-design-freigegeben")' .factory-run/issue.json >/dev/null \
+            || { echo "Kein Freigabe-Label – Abbruch"; exit 1; }
+          node .factory/scripts/jira.mjs labels "$KEY" --add factory-in-arbeit --remove factory-design-abnahme
+          echo "Design freigegeben – die Umsetzung läuft." > .factory-run/c.md
+          node .factory/scripts/jira.mjs comment "$KEY" .factory-run/c.md
+      - run: npm ci
+      - uses: ./.github/actions/run-agent
+        with:
+          name: implement
+          oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          model: ${{ env.MODEL_CODE }}
+          prompt-file: .factory/prompts/implement.md
+          extra: "Ticket: ${{ env.KEY }}. Spec-Ordner: specs/${{ env.KEY }}/"
+          allowed-tools: ${{ env.CODE_TOOLS }}
+          max-turns: "80"
+      - name: Prüfungen
+        run: npm run lint && npm run typecheck && npm test
+      - name: PR auf Umsetzung umstellen, dann pushen
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_PAT }}
+        run: |
+          git config user.name "ai-factory[bot]"
+          git config user.email "ai-factory@users.noreply.github.com"
+          gh pr edit "$BRANCH" --remove-label factory-design --add-label factory-impl
+          gh pr ready "$BRANCH" || true
+          git add -A -- src e2e
+          git commit -m "$KEY: Umsetzung"
+          git push origin "$BRANCH"
+
+  # ---------------------------------------------------------------- Nachbesserung
+  fix:
+    needs: guard
+    if: github.event.action == 'factory-fix'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { token: "${{ secrets.FACTORY_PAT }}", ref: "factory/${{ github.event.client_payload.issue }}" }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - name: Letzten Befund aus dem PR holen
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_PAT }}
+        run: |
+          mkdir -p .factory-run
+          gh pr view "$BRANCH" --json comments \
+            --jq '[.comments[] | select(.body | contains("<!-- factory-feedback -->"))] | .[-2:] | map(.body) | join("\n\n---\n\n")' \
+            > .factory-run/feedback.md
+          test -s .factory-run/feedback.md
+      - run: npm ci
+      - uses: ./.github/actions/run-agent
+        with:
+          name: fix
+          oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          model: ${{ env.MODEL_CODE }}
+          prompt-file: .factory/prompts/fix.md
+          extra: "Ticket: ${{ env.KEY }}. Spec-Ordner: specs/${{ env.KEY }}/"
+          allowed-tools: ${{ env.CODE_TOOLS }}
+          max-turns: "50"
+      - name: Prüfungen
+        run: npm run lint && npm run typecheck && npm test
+      - name: Pushen
+        run: |
+          git config user.name "ai-factory[bot]"
+          git config user.email "ai-factory@users.noreply.github.com"
+          git add -A -- src e2e
+          git commit -m "$KEY: Nachbesserung"
+          git push origin "$BRANCH"

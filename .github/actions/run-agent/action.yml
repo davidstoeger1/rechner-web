@@ -1,0 +1,84 @@
+name: Run agent
+description: Führt Claude Code im Headless-Modus mit einem Prompt aus .factory/prompts aus.
+
+inputs:
+  oauth-token:
+    description: CLAUDE_CODE_OAUTH_TOKEN (Claude-Abo) – alternativ api-key
+    required: false
+    default: ""
+  api-key:
+    description: ANTHROPIC_API_KEY – alternativ oauth-token
+    required: false
+    default: ""
+  name:
+    description: Name des Agents für Logs, z. B. intake
+    required: true
+  model:
+    description: Modell-ID, z. B. claude-sonnet-5-5
+    required: true
+  prompt-file:
+    description: Pfad zur Prompt-Datei
+    required: true
+  extra:
+    description: Zusätzlicher Text, der an den Prompt angehängt wird
+    required: false
+    default: ""
+  allowed-tools:
+    description: Erlaubte Werkzeuge (Komma-getrennt)
+    required: true
+  disallowed-tools:
+    description: Verbotene Werkzeuge (Komma-getrennt)
+    required: false
+    default: "Edit(.github/**),Write(.github/**),Edit(.factory/**),Write(.factory/**),Edit(AGENTS.md),Write(AGENTS.md),WebFetch,WebSearch"
+  max-turns:
+    description: Maximale Anzahl Runden
+    required: false
+    default: "40"
+  mcp-config:
+    description: Optionaler Pfad zu einer MCP-Konfiguration
+    required: false
+    default: ""
+  working-directory:
+    description: Arbeitsverzeichnis
+    required: false
+    default: "."
+
+runs:
+  using: composite
+  steps:
+    - name: Claude Code installieren
+      shell: bash
+      run: npm install -g @anthropic-ai/claude-code@latest >/dev/null 2>&1 && claude --version
+
+    - name: Agent ${{ inputs.name }} ausführen
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.oauth-token }}
+        ANTHROPIC_API_KEY: ${{ inputs.api-key }}
+        PROMPT_FILE: ${{ inputs.prompt-file }}
+        EXTRA: ${{ inputs.extra }}
+        MODEL: ${{ inputs.model }}
+        ALLOWED: ${{ inputs.allowed-tools }}
+        DISALLOWED: ${{ inputs.disallowed-tools }}
+        MAX_TURNS: ${{ inputs.max-turns }}
+        MCP_CONFIG: ${{ inputs.mcp-config }}
+        AGENT_NAME: ${{ inputs.name }}
+      run: |
+        set -euo pipefail
+        mkdir -p .factory-run
+        PROMPT="$(cat "$PROMPT_FILE")"
+        if [ -n "$EXTRA" ]; then PROMPT="$PROMPT"$'\n\n'"$EXTRA"; fi
+        ARGS=(-p "$PROMPT" --model "$MODEL" --max-turns "$MAX_TURNS"
+              --allowedTools "$ALLOWED" --output-format json)
+        if [ -n "$DISALLOWED" ]; then ARGS+=(--disallowedTools "$DISALLOWED"); fi
+        if [ -n "$MCP_CONFIG" ]; then ARGS+=(--mcp-config "$MCP_CONFIG"); fi
+        claude "${ARGS[@]}" > ".factory-run/agent-$AGENT_NAME.json"
+        # Kurzfassung ins Log und in die Job-Zusammenfassung
+        node -e '
+          const r = require(process.argv[1]);
+          const line = `Agent ${process.argv[2]}: ${r.subtype ?? "?"}, Runden ${r.num_turns ?? "?"}, Kosten (API-Äquivalent) ${r.total_cost_usd ?? "?"} USD`;
+          console.log(line);
+          require("fs").appendFileSync(process.env.GITHUB_STEP_SUMMARY, `- ${line}\n`);
+          if (r.is_error) { console.error(r.result); process.exit(1); }
+        ' "$PWD/.factory-run/agent-$AGENT_NAME.json" "$AGENT_NAME"

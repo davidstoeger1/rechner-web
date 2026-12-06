@@ -1,0 +1,185 @@
+# AI-Factory: Prüfungen auf Pull Requests der Factory (Label factory-impl)
+#   review    unabhängiges Review gegen Spec und Regeln  → Status factory/review
+#   validate  verdeckte Szenarien im Browser            → Status factory/scenarios
+# Bei Mängeln: Kommentar mit Befund + repository_dispatch factory-fix (höchstens 3 Runden).
+# Sind beide Status grün, schaltet die Factory Auto-Merge ein.
+name: factory-pr
+
+on:
+  pull_request:
+    types: [synchronize, labeled, ready_for_review]
+
+permissions:
+  contents: write        # repository_dispatch auslösen
+  pull-requests: write
+  statuses: write
+
+concurrency:
+  group: factory-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  BRANCH: ${{ github.event.pull_request.head.ref }}
+  SHA: ${{ github.event.pull_request.head.sha }}
+  PR: ${{ github.event.pull_request.number }}
+  GH_TOKEN: ${{ github.token }}
+  MAX_FEEDBACK: "5"   # höchstens 5 Befund-Kommentare, dann Eskalation
+
+jobs:
+  # Revert-PRs aus dem Release-Workflow brauchen kein Review und keine Szenarien.
+  revert-pass:
+    if: contains(github.event.pull_request.labels.*.name, 'factory-revert')
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          for ctx in factory/review factory/scenarios; do
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=success -f context="$ctx" \
+              -f description="Revert – übersprungen"
+          done
+
+  review:
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'factory-impl') &&
+      !github.event.pull_request.draft &&
+      (github.event.action != 'labeled' || github.event.label.name == 'factory-impl')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      verdict: ${{ steps.result.outputs.verdict }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.SHA }}", fetch-depth: 0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Kontext vorbereiten
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=pending -f context=factory/review -f description="Review läuft"
+          KEY="${BRANCH#factory/}"
+          [[ "$KEY" =~ ^[A-Z][A-Z0-9]+-[0-9]+$ ]] || exit 1
+          echo "KEY=$KEY" >> "$GITHUB_ENV"
+          mkdir -p .factory-run
+          git diff "origin/${{ github.event.pull_request.base.ref }}...HEAD" -- . ':(exclude)package-lock.json' > .factory-run/diff.patch
+      - uses: ./.github/actions/run-agent
+        with:
+          name: review
+          oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          model: ${{ vars.MODEL_REVIEW || 'claude-opus-5-5' }}
+          prompt-file: .factory/prompts/review.md
+          extra: "Ticket: ${{ env.KEY }}. Spec-Ordner: specs/${{ env.KEY }}/"
+          allowed-tools: Read,Glob,Grep,Write
+          max-turns: "30"
+      - name: Ergebnis auswerten
+        id: result
+        run: |
+          verdict=$(jq -r '.verdict' .factory-run/review.json)
+          [[ "$verdict" == approve || "$verdict" == request_changes ]] || { echo "Ungültiges Review"; exit 1; }
+          echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+          node -e '
+            const r = require("./.factory-run/review.json");
+            const lines = [r.verdict === "approve" ? "<!-- factory-review -->\n### Review: freigegeben" : "<!-- factory-feedback -->\n<!-- factory-review -->\n### Review: Änderungen nötig", "", r.summary, ""];
+            if (r.criteria?.length) {
+              lines.push("| Kriterium | umgesetzt | getestet | Hinweis |", "| --- | --- | --- | --- |");
+              for (const c of r.criteria) lines.push(`| ${c.id} | ${c.implemented ? "ja" : "nein"} | ${c.tested ? "ja" : "nein"} | ${c.note ?? ""} |`);
+              lines.push("");
+            }
+            for (const f of r.findings ?? []) lines.push(`- **${f.file}**: ${f.problem} → ${f.fix}`);
+            require("fs").writeFileSync(".factory-run/review-comment.md", lines.join("\n"));
+          '
+          gh pr comment "$PR" --body-file .factory-run/review-comment.md
+          if [ "$verdict" = approve ]; then
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=success -f context=factory/review -f description="Freigegeben"
+          else
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=failure -f context=factory/review -f description="Änderungen nötig"
+          fi
+
+  validate:
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'factory-impl') &&
+      !github.event.pull_request.draft &&
+      (github.event.action != 'labeled' || github.event.label.name == 'factory-impl')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      passed: ${{ steps.score.outputs.passed }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.SHA }}" }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - name: App bauen und lokal starten
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=pending -f context=factory/scenarios -f description="Validierung läuft"
+          KEY="${BRANCH#factory/}"
+          [[ "$KEY" =~ ^[A-Z][A-Z0-9]+-[0-9]+$ ]] || exit 1
+          echo "KEY=$KEY" >> "$GITHUB_ENV"
+          npm ci && npm run build
+          nohup npx vite preview --port 4173 --strictPort > /tmp/preview.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://localhost:4173 >/dev/null && break; sleep 2; done
+          curl -sf http://localhost:4173 >/dev/null
+      # Der Validierungs-Agent sieht nur das Szenario-Repo, nicht den Code der App.
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/rechner-scenarios
+          token: ${{ secrets.SCENARIOS_PAT }}
+          path: validation
+      - name: Szenario-Datei vorhanden?
+        run: test -f "validation/scenarios/$KEY.yaml"
+      - uses: ./.github/actions/run-agent
+        with:
+          name: validate
+          oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          model: ${{ vars.MODEL_MAIN || 'claude-sonnet-5-5' }}
+          prompt-file: ${{ github.workspace }}/validation/prompts/validate.md
+          extra: "Ticket: ${{ env.KEY }}. Szenarien: scenarios/${{ env.KEY }}.yaml. App-Adresse: http://localhost:4173/"
+          allowed-tools: Read,Write,mcp__playwright
+          disallowed-tools: ""
+          mcp-config: mcp/playwright.json
+          max-turns: "150"
+          working-directory: validation
+      - name: Quote berechnen
+        id: score
+        working-directory: validation
+        run: node scripts/score.mjs "scenarios/$KEY.yaml" results.json
+      - name: Status setzen
+        if: always() && steps.score.outcome != 'skipped'
+        run: |
+          if [ "${{ steps.score.outputs.passed }}" = "true" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=success -f context=factory/scenarios -f description="${{ steps.score.outputs.summary }}"
+          else
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=failure -f context=factory/scenarios -f description="${{ steps.score.outputs.summary }}"
+            { echo "<!-- factory-feedback -->"; echo "### Validierung: Erwartungen nicht erfüllt"; echo; cat validation/feedback.md; } > /tmp/fb.md
+            gh pr comment "$PR" --body-file /tmp/fb.md
+          fi
+
+  # ---------------------------------------------------------------- Entscheidung: mergen oder nachbessern
+  decide:
+    needs: [review, validate]
+    if: always() && needs.review.result == 'success' && needs.validate.result != 'cancelled'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Auto-Merge oder Nachbesserung
+        env:
+          FACTORY_PAT: ${{ secrets.FACTORY_PAT }}
+          JIRA_BASE_URL: ${{ vars.JIRA_BASE_URL }}
+        run: |
+          KEY="${BRANCH#factory/}"
+          [[ "$KEY" =~ ^[A-Z][A-Z0-9]+-[0-9]+$ ]] || exit 1
+          verdict="${{ needs.review.outputs.verdict }}"
+          passed="${{ needs.validate.outputs.passed }}"
+          if [ "$verdict" = approve ] && [ "$passed" = true ]; then
+            GH_TOKEN="$FACTORY_PAT" gh pr merge "$PR" --auto --squash --repo "$GITHUB_REPOSITORY"
+            echo "Auto-Merge eingeschaltet" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          rounds=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json comments \
+            --jq '[.comments[] | select(.body | contains("<!-- factory-feedback -->"))] | length')
+          if [ "$rounds" -ge "$MAX_FEEDBACK" ]; then
+            gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body "$rounds Befunde ohne Erfolg – Eskalation an einen Menschen."
+            gh pr edit "$PR" --repo "$GITHUB_REPOSITORY" --add-label factory-eskaliert
+            exit 0
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/dispatches" -f event_type=factory-fix \
+            -f "client_payload[issue]=$KEY" -f "client_payload[pr]=$PR"
+          echo "Nachbesserung angestoßen (Runde $rounds)" >> "$GITHUB_STEP_SUMMARY"

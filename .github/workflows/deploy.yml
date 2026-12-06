@@ -1,0 +1,148 @@
+# Produktion: GitHub Pages. Nach jedem Merge auf main:
+#   deploy   bauen (Unterpfad /rechner-web/) und auf GitHub Pages veröffentlichen
+#   smoke    Smoke-Test gegen die Produktion
+#   release  Rückmeldung an Jira (nur Factory-Commits "KEY: …")
+#   revert   Smoke-Test rot → Revert-PR mit Auto-Merge, Hinweis in Jira
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    outputs:
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - name: Bauen für GitHub Pages
+        env:
+          VITE_BASE: /${{ github.event.repository.name }}/
+        run: |
+          npm run build
+          cp dist/index.html dist/404.html   # Direktaufrufe wie /rechner-web/werkzeuge/prozent
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: dist }
+      - id: pages
+        uses: actions/deploy-pages@v4
+
+  smoke:
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci && npx playwright install --with-deps chromium
+      - name: Smoke-Test gegen Produktion
+        env:
+          BASE_URL: ${{ needs.deploy.outputs.url }}
+        run: npx playwright test e2e/smoke.spec.ts
+
+  release:
+    needs: [deploy, smoke]
+    if: "!startsWith(github.event.head_commit.message, 'Revert')"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      JIRA_BASE_URL: ${{ vars.JIRA_BASE_URL }}
+      JIRA_EMAIL: ${{ vars.JIRA_EMAIL }}
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+      COMMIT_MSG: ${{ github.event.head_commit.message }}
+      APP_URL: ${{ needs.deploy.outputs.url }}
+    steps:
+      - name: Ticket aus Commit lesen
+        id: key
+        run: |
+          KEY=$(printf '%s' "$COMMIT_MSG" | head -1 | grep -oE '^[A-Z][A-Z0-9]+-[0-9]+' || true)
+          echo "key=$KEY" >> "$GITHUB_OUTPUT"
+          [ -n "$KEY" ] || echo "Kein Factory-Commit – keine Rückmeldung an Jira." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@v4
+        if: steps.key.outputs.key != ''
+      - uses: actions/setup-node@v4
+        if: steps.key.outputs.key != ''
+        with: { node-version: 22 }
+      - name: Kontext für den Release-Agent
+        if: steps.key.outputs.key != ''
+        run: |
+          mkdir -p .factory-run
+          PR=$(printf '%s' "$COMMIT_MSG" | head -1 | grep -oE '\(#[0-9]+\)' | tr -dc '0-9' || true)
+          cat > .factory-run/release-context.md <<EOF
+          App: $APP_URL
+          Pull Request: ${{ github.server_url }}/${{ github.repository }}/pull/$PR
+          Prüfungen: CI, CodeQL, Gitleaks, Review, verdeckte Szenarien und Smoke-Test in Produktion bestanden.
+          EOF
+      - uses: ./.github/actions/run-agent
+        if: steps.key.outputs.key != ''
+        with:
+          name: release
+          oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          model: ${{ vars.MODEL_LIGHT || 'claude-haiku-5-5' }}
+          prompt-file: .factory/prompts/release.md
+          extra: "Ticket: ${{ steps.key.outputs.key }}. Spec-Ordner: specs/${{ steps.key.outputs.key }}/"
+          allowed-tools: Read,Glob,Write
+          max-turns: "10"
+      - name: Jira aktualisieren
+        if: steps.key.outputs.key != ''
+        env:
+          KEY: ${{ steps.key.outputs.key }}
+        run: |
+          node .factory/scripts/jira.mjs comment "$KEY" .factory-run/release.md
+          node .factory/scripts/jira.mjs labels "$KEY" --add factory-erledigt --remove factory-in-arbeit
+
+  revert:
+    needs: [deploy, smoke]
+    if: failure() && needs.smoke.result == 'failure' && !startsWith(github.event.head_commit.message, 'Revert')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ secrets.FACTORY_PAT }}
+      JIRA_BASE_URL: ${{ vars.JIRA_BASE_URL }}
+      JIRA_EMAIL: ${{ vars.JIRA_EMAIL }}
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+      COMMIT_MSG: ${{ github.event.head_commit.message }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { token: "${{ secrets.FACTORY_PAT }}", fetch-depth: 2 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Revert-PR mit Auto-Merge
+        run: |
+          git config user.name "ai-factory[bot]"
+          git config user.email "ai-factory@users.noreply.github.com"
+          branch="revert-${GITHUB_SHA::8}"
+          git checkout -b "$branch"
+          git revert --no-edit HEAD
+          git push origin "$branch"
+          gh pr create --base main --head "$branch" --label factory-revert \
+            --title "Revert: $(printf '%s' "$COMMIT_MSG" | head -1)" \
+            --body "Smoke-Test in Produktion fehlgeschlagen. Automatischer Revert von ${GITHUB_SHA}."
+          gh pr merge "$branch" --auto --squash
+      - name: Jira informieren
+        run: |
+          KEY=$(printf '%s' "$COMMIT_MSG" | head -1 | grep -oE '^[A-Z][A-Z0-9]+-[0-9]+' || true)
+          [ -n "$KEY" ] || exit 0
+          echo "Nach dem Release ist der Smoke-Test in Produktion fehlgeschlagen. Die Änderung wird automatisch zurückgenommen; ein Mensch prüft die Ursache." > /tmp/c.md
+          node .factory/scripts/jira.mjs comment "$KEY" /tmp/c.md
+          node .factory/scripts/jira.mjs labels "$KEY" --add factory-eskaliert

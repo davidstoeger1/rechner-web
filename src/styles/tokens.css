@@ -1,0 +1,29 @@
+/* Design-Tokens der App. Neue Seiten verwenden ausschließlich diese Variablen. */
+:root {
+  --color-bg: #f6f7f9;
+  --color-surface: #ffffff;
+  --color-text: #1d2330;
+  --color-text-muted: #5a6170;
+  --color-primary: #1f4e79;
+  --color-primary-hover: #173b5c;
+  --color-border: #cfd6e0;
+  --color-error: #b42318;
+  --color-error-bg: #fef3f2;
+  --color-success-bg: #eef3f8;
+
+  --font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-size-sm: 0.875rem;
+  --font-size-md: 1rem;
+  --font-size-lg: 1.25rem;
+  --font-size-xl: 1.75rem;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  --radius: 8px;
+  --content-width: 720px;
+}
