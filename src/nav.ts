@@ -9,6 +9,7 @@ export const NAV: NavGroup[] = [
     items: [
       { label: "Prozent", path: "/werkzeuge/prozent" },
       { label: "Summe", path: "/werkzeuge/summe" },
+      { label: "Minus", path: "/werkzeuge/minus" },
     ],
   },
 ];

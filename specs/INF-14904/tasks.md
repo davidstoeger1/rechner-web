@@ -1,0 +1,22 @@
+# Aufgaben INF-14904
+
+- [ ] T1 Logik `src/features/minus/minus.ts`: `parseAmount`, `subtractCents`, `formatCents` (bigint, Hundertstel).
+- [ ] T2 Unit-Tests `minus.test.ts`, mindestens ein Test je Regel:
+  - AK1 `12,50` − `7,25` → „5,25“; `7` − `10` → „-3,00“ (Reihenfolge)
+  - AK2 negative Werte: `-5` − `3` → „-8,00“; `5` − `-3` → „8,00“; `-1,50` − `-2,50` → „1,00“
+  - AK3 `0,3` − `0,1` → „0,20“; `1,005` → Error
+  - AK4 Punkt und Komma
+  - AK5 sehr große Werte: `1000000000000` − `1` → „999.999.999.999,00“
+  - AK6 Formatierung: immer 2 Nachkommastellen, Tausenderpunkt, `0` − `0` → „0,00“
+  - AK7 leer, Whitespace, `abc`, `1,5,5`, `1e3` → Error mit Text „Bitte eine gültige Zahl eingeben.“
+  - `-0` → „0,00“
+- [ ] T3 Seite `MinusPage.tsx` nach Vorlage `PercentPage` (nur `PageLayout`, `TextField`, `Button`, `ResultBox`).
+- [ ] T4 Komponententests `MinusPage.test.tsx`:
+  - Ergebnis nach Klick (AK1, AK8)
+  - kein Ergebnis vor dem Klick
+  - Fehler unter dem Feld mit `aria-invalid` und Beschreibung, kein Ergebnis (AK7)
+  - Fehler nur am betroffenen Feld, beide Felder bei zwei Fehlern
+  - Fehler beheben und erneut berechnen (AK9)
+- [ ] T5 Route in `src/routes.tsx` und Menüeintrag „Minus“ in `src/nav.ts` (Gruppe „Werkzeuge“) (AK10).
+- [ ] T6 Playwright-Test `e2e/minus.spec.ts`: über das Menü zu „Minus“, `12,50` und `7,25` → „5,25“; Fehlerfall; Direktaufruf `/werkzeuge/minus`.
+- [ ] T7 Prüfen: `npm run lint`, `npm run typecheck`, `npm test` fehlerfrei. Bestehende Tests unverändert.
